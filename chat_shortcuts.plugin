@@ -1,0 +1,252 @@
+from typing import Any, List, Optional
+import json
+import os
+
+from base_plugin import BasePlugin, HookResult, HookStrategy
+from ui.settings import Header, Text, Switch, Divider
+from file_utils import get_plugins_dir, write_file, read_file, ensure_dir_exists
+from android_utils import log, run_on_ui_thread
+from client_utils import get_last_fragment
+from ui.bulletin import BulletinHelper
+
+__id__ = "chat_shortcuts"
+__name__ = "اختصارات"
+__description__ = ".d الاسم لحفظ اختصار\nاكتب الاسم للذهاب للمحادثة"
+__author__ = "@DRR_R2"
+__version__ = "1.0.0"
+__icon__ = "UtyaDuck/5"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.3.3"
+
+SHORTCUTS_PATH = None
+
+
+class ChatShortcutsPlugin(BasePlugin):
+    def on_plugin_load(self):
+        global SHORTCUTS_PATH
+        plugins_dir = get_plugins_dir()
+        SHORTCUTS_PATH = os.path.join(plugins_dir, "chat_shortcuts.json")
+        ensure_dir_exists(plugins_dir)
+        self.add_on_send_message_hook()
+        self.log("Chat Shortcuts plugin loaded")
+
+    def _load_shortcuts(self) -> dict:
+        if not SHORTCUTS_PATH or not os.path.exists(SHORTCUTS_PATH):
+            return {}
+        data = read_file(SHORTCUTS_PATH)
+        if data:
+            try:
+                return json.loads(data)
+            except json.JSONDecodeError:
+                log("Failed to decode shortcuts file")
+        return {}
+
+    def _save_shortcuts(self, shortcuts: dict):
+        write_file(SHORTCUTS_PATH, json.dumps(shortcuts, ensure_ascii=False, indent=2))
+
+    def _get_current_dialog_id(self, params) -> Optional[int]:
+        log(f"[ChatShortcuts] _get_current_dialog_id: params type={type(params).__name__}")
+
+        dialog_id = getattr(params, "dialog_id", None)
+        log(f"[ChatShortcuts] params.dialog_id = {dialog_id}")
+        if dialog_id is not None:
+            try:
+                return int(dialog_id)
+            except (ValueError, TypeError) as e:
+                log(f"[ChatShortcuts] dialog_id int() failed: {e}")
+
+        dialog_id = getattr(params, "dialogId", None)
+        log(f"[ChatShortcuts] params.dialogId = {dialog_id}")
+        if dialog_id is not None:
+            try:
+                return int(dialog_id)
+            except (ValueError, TypeError) as e:
+                log(f"[ChatShortcuts] dialogId int() failed: {e}")
+
+        peer = getattr(params, "peer", None)
+        log(f"[ChatShortcuts] params.peer = {peer}, type={type(peer).__name__ if peer else 'N/A'}")
+        if peer is not None:
+            try:
+                peer_id = int(peer)
+                log(f"[ChatShortcuts] peer as int = {peer_id}")
+                return peer_id
+            except (ValueError, TypeError) as e:
+                log(f"[ChatShortcuts] peer int() failed: {e}")
+            try:
+                from org.telegram.tgnet import TLRPC
+                if hasattr(peer, "user_id") and peer.user_id != 0:
+                    log(f"[ChatShortcuts] peer.user_id = {peer.user_id}")
+                    return int(peer.user_id)
+                if hasattr(peer, "chat_id") and peer.chat_id != 0:
+                    log(f"[ChatShortcuts] peer.chat_id = {peer.chat_id}")
+                    return -int(peer.chat_id)
+                if hasattr(peer, "channel_id") and peer.channel_id != 0:
+                    log(f"[ChatShortcuts] peer.channel_id = {peer.channel_id}")
+                    return -1000000000000 - int(peer.channel_id)
+                log(f"[ChatShortcuts] peer has no valid id fields")
+            except Exception as ex:
+                log(f"[ChatShortcuts] peer parsing error: {ex}")
+
+        try:
+            fragment = get_last_fragment()
+            log(f"[ChatShortcuts] fallback fragment={fragment}")
+            if fragment:
+                fragment_dialog_id = fragment.getDialogId()
+                log(f"[ChatShortcuts] fragment.getDialogId() = {fragment_dialog_id}")
+                if fragment_dialog_id:
+                    return int(fragment_dialog_id)
+        except Exception as ex:
+            log(f"[ChatShortcuts] fragment fallback error: {ex}")
+
+        log("[ChatShortcuts] All methods failed to get dialog_id")
+        return None
+
+    def _navigate_to_dialog(self, dialog_id: int, account: int = 0):
+        def navigate():
+            log(f"[ChatShortcuts] navigate: dialog_id={dialog_id}, account={account}")
+
+            f = get_last_fragment()
+            log(f"[ChatShortcuts] fragment={f}")
+            if not f:
+                return
+
+            activity = f.getParentActivity()
+            if not activity:
+                log("[ChatShortcuts] no activity, aborting")
+                return
+
+            from android.content import Intent
+            from android.net import Uri
+
+            intent = Intent(Intent.ACTION_VIEW)
+            intent.setData(Uri.parse(f"tg://user?id={dialog_id}"))
+            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            activity.startActivity(intent)
+            log(f"[ChatShortcuts] tg://user?id={dialog_id} intent sent")
+
+        run_on_ui_thread(navigate)
+
+    def on_send_message_hook(self, account: int, params: Any) -> HookResult:
+        if not isinstance(getattr(params, "message", None), str):
+            return HookResult()
+
+        raw_text = params.message.strip()
+        log(f"[ChatShortcuts] on_send_message_hook: text='{raw_text}', account={account}")
+
+        if raw_text.startswith(".d "):
+            name = raw_text[3:].strip()
+            if not name:
+                params.message = ".d الاسم"
+                return HookResult(strategy=HookStrategy.MODIFY, params=params)
+
+            dialog_id = self._get_current_dialog_id(params)
+            if not dialog_id:
+                params.message = "خطا في معرفة المحادثة"
+                return HookResult(strategy=HookStrategy.MODIFY, params=params)
+
+            shortcuts = self._load_shortcuts()
+            shortcuts[name] = dialog_id
+            self._save_shortcuts(shortcuts)
+
+            def notify():
+                BulletinHelper.show_success(f"تم حفظ {name}")
+
+            run_on_ui_thread(notify)
+            return HookResult(strategy=HookStrategy.CANCEL)
+
+        direct_mode = self.get_setting("direct_mode", True)
+        if direct_mode:
+            shortcuts = self._load_shortcuts()
+            if raw_text in shortcuts:
+                self._navigate_to_dialog(int(shortcuts[raw_text]), account)
+                return HookResult(strategy=HookStrategy.CANCEL)
+
+        return HookResult()
+
+    def create_settings(self) -> List[Any]:
+        shortcuts = self._load_shortcuts()
+
+        def make_delete_callback(sname):
+            def on_long_click(view=None):
+                self._confirm_delete_shortcut(sname)
+            return on_long_click
+
+        settings = [
+            Header(text="اختصارات المحادثات"),
+            Switch(
+                key="direct_mode",
+                text="التنقل المباشر",
+                default=True,
+            ),
+        ]
+
+        if shortcuts:
+            settings.append(Header(text=f"الاختصارات ({len(shortcuts)})"))
+            for name, dialog_id in shortcuts.items():
+                settings.append(
+                    Text(
+                        text=name,
+                        subtext=str(dialog_id),
+                        on_long_click=make_delete_callback(name),
+                    )
+                )
+
+            def clear_all(view=None):
+                self._confirm_clear_all()
+
+            settings.append(
+                Text(
+                    text="مسح الكل",
+                    red=True,
+                    on_click=clear_all,
+                )
+            )
+        else:
+            settings.append(Header(text="لا يوجد اختصارات"))
+
+        return settings
+
+    def _confirm_delete_shortcut(self, name):
+        fragment = get_last_fragment()
+        if not fragment:
+            return
+        activity = fragment.getParentActivity()
+        if not activity:
+            return
+
+        from ui.alert import AlertDialogBuilder
+
+        builder = AlertDialogBuilder(activity)
+        builder.set_title("حذف اختصار")
+        builder.set_message(f"حذف {name}؟")
+        builder.set_positive_button("حذف", lambda b, w: self._do_delete_shortcut(name))
+        builder.set_negative_button("الغاء", lambda b, w: b.dismiss())
+        builder.show()
+
+    def _do_delete_shortcut(self, name):
+        shortcuts = self._load_shortcuts()
+        if name in shortcuts:
+            del shortcuts[name]
+            self._save_shortcuts(shortcuts)
+            self.set_setting("_reload", True, reload_settings=True)
+
+    def _confirm_clear_all(self):
+        fragment = get_last_fragment()
+        if not fragment:
+            return
+        activity = fragment.getParentActivity()
+        if not activity:
+            return
+
+        from ui.alert import AlertDialogBuilder
+
+        builder = AlertDialogBuilder(activity)
+        builder.set_title("مسح الكل")
+        builder.set_message("حذف كل الاختصارات؟")
+        builder.set_positive_button("مسح", lambda b, w: self._do_clear_all())
+        builder.set_negative_button("الغاء", lambda b, w: b.dismiss())
+        builder.show()
+
+    def _do_clear_all(self):
+        self._save_shortcuts({})
+        self.set_setting("_reload", True, reload_settings=True)
